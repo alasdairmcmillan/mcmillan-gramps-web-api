@@ -26,6 +26,17 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from gramps.gen.datehandler import parser
+from gramps.gen.db import DbTxn
+from gramps.gen.lib import (
+    Event,
+    EventRef,
+    EventType,
+    Name,
+    Person,
+    Place,
+    PlaceName,
+)
 from werkzeug.exceptions import HTTPException
 
 from gramps_webapi.api.llm import clean_answer
@@ -45,7 +56,7 @@ from gramps_webapi.api.llm.tools import (
 )
 from gramps_webapi.api.llm.deps import AgentDeps
 from gramps_webapi.api.search import get_search_indexer
-from gramps_webapi.api.util import abort_with_message
+from gramps_webapi.api.util import abort_with_message, get_db_outside_request
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, user_db
 from gramps_webapi.auth.const import ROLE_OWNER
@@ -289,7 +300,9 @@ class TestFilterPeopleTool(FilterToolTestCase):
     def test_max_results(self):
         result = self._call(filter_people, query="'Garner' in surname", max_results=5)
         self.assertEqual(len(_result_ids(result)), 5)
-        self.assertRegex(result, r"Showing 5 of \d+ matching persons")
+        self.assertRegex(result, r"^Total: \d+ matching people\. PARTIAL LIST: only 5 ")
+        self.assertIn("increase max_results", result)
+        self.assertRegex(result, r"Showing 5 of \d+ matching people\.")
 
     def test_probably_alive(self):
         result = self._call(
@@ -321,6 +334,166 @@ class TestFilterPeopleTool(FilterToolTestCase):
             show_relation_with="INVALID",
         )
         self.assertEqual(len(_result_ids(result)), 7)
+
+
+class TestTotals(FilterToolTestCase):
+    """The tools state the exact total, also if the list is cut."""
+
+    PARISH = "Testparish"
+
+    @classmethod
+    def setUpClass(cls):
+        """Add 27 people born in a parish before 1800, and some who don't count."""
+        dates = [str(1700 + i) for i in range(26)] + ["before 1800"]
+        others = ["1800", "before 1801", "after 1805", ""]
+        cls.expected = []
+        cls.added = []
+        with TEST_APP.app_context():
+            db = cls._open_db()
+            with DbTxn("Add people", db) as trans:
+                place = Place()
+                place.set_name(PlaceName(value=cls.PARISH))
+                cls.place = db.add_place(place, trans)
+                for number, date in enumerate(dates + others):
+                    event = Event()
+                    event.set_type(EventType.BIRTH)
+                    event.set_date_object(parser.parse(date))
+                    event.set_place_handle(cls.place)
+                    event.set_description("long text " * 100)
+                    # one of the 27 is private
+                    event.set_privacy(number == 0)
+                    db.add_event(event, trans)
+                    ref = EventRef()
+                    ref.set_reference_handle(event.handle)
+                    person = Person()
+                    name = Name()
+                    name.set_first_name(f"Test{number}")
+                    person.set_primary_name(name)
+                    person.set_birth_ref(ref)
+                    person.set_privacy(number == 0)
+                    if number == 1:
+                        # refer to a birth twice, and to a private event
+                        person.add_event_ref(EventRef(ref))
+                        private_ref = EventRef()
+                        private_ref.set_reference_handle(cls.added[0][1])
+                        person.add_event_ref(private_ref)
+                    db.add_person(person, trans)
+                    cls.added.append((person.handle, event.handle))
+                    if number == 1:
+                        cls.participant = person.gramps_id
+                    if number < len(dates):
+                        cls.expected.append(person.gramps_id)
+            db.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        with TEST_APP.app_context():
+            db = cls._open_db()
+            with DbTxn("Remove people", db) as trans:
+                for person, event in cls.added:
+                    db.remove_person(person, trans)
+                    db.remove_event(event, trans)
+                db.remove_place(cls.place, trans)
+            db.close()
+
+    @staticmethod
+    def _open_db():
+        return get_db_outside_request(
+            tree=TEST_TREE, view_private=True, readonly=False, user_id="test_user"
+        )
+
+    def _born_before_1800(self, **kwargs):
+        return self._call(
+            filter_people,
+            query="0 < birth.date.sortval < Date('1800')",
+            birth_place=self.PARISH,
+            **kwargs,
+        )
+
+    def test_complete_list(self):
+        result = self._born_before_1800()
+        self.assertTrue(
+            result.startswith("Total: 27 matching people. All of them are listed"),
+            result[:200],
+        )
+        self.assertCountEqual(_result_ids(result), self.expected)
+        self.assertNotIn("PARTIAL", result)
+
+    def test_more_matches_than_fit(self):
+        self.ctx.deps.max_context_length = 20000
+        result = self._born_before_1800()
+        shown = len(_result_ids(result))
+        self.assertGreater(shown, 0)
+        self.assertLess(shown, 27)
+        self.assertTrue(
+            result.startswith(
+                f"Total: 27 matching people. PARTIAL LIST: only {shown} of them"
+            ),
+            result[:200],
+        )
+        # a higher max_results would not help
+        self.assertNotIn("max_results", result)
+        self.assertTrue(
+            result.endswith(
+                f"Showing {shown} of 27 matching people. The list is incomplete."
+            )
+        )
+
+    def test_no_match_fits(self):
+        self.ctx.deps.max_context_length = 100
+        result = self._born_before_1800()
+        self.assertTrue(
+            result.startswith("Total: 27 matching people. PARTIAL LIST: only 0 "),
+            result[:200],
+        )
+
+    def test_max_results_equal_to_total(self):
+        result = self._born_before_1800(max_results=27)
+        self.assertIn("Total: 27 matching people. All of them", result)
+
+    def test_private_people_not_counted(self):
+        self.ctx.deps.include_private = False
+        result = self._born_before_1800()
+        self.assertTrue(result.startswith("Total: 26 matching people. All "))
+        self.assertNotIn(self.expected[0], _result_ids(result))
+
+    def test_events_of_participant(self):
+        result = self._call(filter_events, participant_id=self.participant)
+        self.assertTrue(result.startswith("Total: 2 matching events. All "), result)
+        self.ctx.deps.include_private = False
+        result = self._call(filter_events, participant_id=self.participant)
+        self.assertTrue(result.startswith("Total: 1 matching events. All "), result)
+
+    def test_before_date(self):
+        """ "before 1800" is before 1800, but not in the 1790s."""
+        before = self.expected[-1]
+        result = self._call(
+            filter_events,
+            query="0 < date.sortval < Date('1800')",
+            place=self.PARISH,
+        )
+        self.assertTrue(result.startswith("Total: 27 matching events. All "))
+        result = self._call(
+            filter_people,
+            query="Date('1790') <= birth.date.sortval < Date('1800')",
+            birth_place=self.PARISH,
+        )
+        self.assertNotIn(before, result)
+        # within other conditions
+        result = self._call(
+            filter_people,
+            query="any(events, 0 < date.sortval < Date('1800'))"
+            " and 'Test26' in given_name",
+        )
+        self.assertEqual(_result_ids(result), [before])
+
+    def test_families(self):
+        result = self._call(
+            filter_families, query="'Garner' in father.surname", max_results=2
+        )
+        self.assertRegex(
+            result, r"^Total: \d+ matching families\. PARTIAL LIST: only 2 "
+        )
 
 
 class TestFilterEventsTool(FilterToolTestCase):
@@ -460,7 +633,7 @@ class TestSearchFulltext(unittest.TestCase):
 
     def test_hits_have_type_and_link(self):
         result = self._search(query="Lewis Anderson Garner", object_type="Person")
-        self.assertTrue(result.startswith("## Person: "), result[:100])
+        self.assertRegex(result, r"^Total: \d+ matches\..*\n\n## Person: ")
         self.assertIn("(/person/I0044)", result)
 
     def test_hits_include_dates(self):
@@ -475,7 +648,13 @@ class TestSearchFulltext(unittest.TestCase):
 
     def test_truncation_message(self):
         result = self._search(query="Garner", max_results=1)
+        self.assertRegex(result, r"^Total: \d+ matches\. PARTIAL LIST: only 1 ")
         self.assertRegex(result, r"Showing 1 of \d+ matches\.")
+
+    def test_total_when_no_match_fits(self):
+        self.ctx.deps.max_context_length = 10
+        result = self._search(query="Garner")
+        self.assertRegex(result, r"^Total: \d+ matches\. PARTIAL LIST: only 0 ")
 
     def test_no_results_hint(self):
         result = self._search(query="Xyzzyqwertyuiop")
