@@ -31,11 +31,19 @@ from pydantic_ai import RunContext
 from werkzeug.exceptions import HTTPException
 
 from ..resources.filters import apply_filter
-from ..resources.util import get_one_relationship
+from ..resources.util import get_object_or_none, get_one_relationship
 from ..search import get_search_indexer
 from ..util import get_db_outside_request, get_logger
 from .deps import AgentDeps
-from .render import render_handle, render_object
+from .render import RENDERERS, render_handle, render_object
+
+# plural labels of the namespaces the filter tools support
+_PLURALS = {"Person": "people", "Event": "events", "Family": "families"}
+
+
+# upper bounds of the max_results parameter
+MAX_FILTER_RESULTS = 100
+MAX_SEARCH_RESULTS = 50
 
 
 def _query_rule(query: str) -> dict[str, Any]:
@@ -153,6 +161,83 @@ def _resolve_places(db_handle, query: str) -> str:
     return ast.unparse(_LocatedIn(db_handle).visit(tree))
 
 
+class _BeforeDate(ast.NodeTransformer):
+    """Let `0 < path.sortval < Date('1800')` match the date "before 1800".
+
+    Gramps gives "before 1800" the same sortval as 1800, so the comparison
+    alone misses it. Ranges with a start date are left alone: "before 1800"
+    does not say that something happened in e.g. the 1790s.
+    """
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if not (
+            isinstance(node.left, ast.Constant)
+            and node.left.value == 0
+            and len(node.ops) == 2
+            and all(isinstance(op, ast.Lt) for op in node.ops)
+        ):
+            return node
+        sortval, end = node.comparators
+        if not (
+            isinstance(sortval, ast.Attribute)
+            and sortval.attr == "sortval"
+            and isinstance(end, ast.Call)
+            and isinstance(end.func, ast.Name)
+            and end.func.id == "Date"
+        ):
+            return node
+        date = ast.unparse(sortval.value)
+        before = (
+            f"{date}.sortval == {ast.unparse(end)}"
+            f" and {date}.modifier == Date.MOD_BEFORE"
+        )
+        return ast.BoolOp(
+            op=ast.Or(), values=[node, ast.parse(before, mode="eval").body]
+        )
+
+
+def _include_before_dates(query: str) -> str:
+    """Make the "before" comparisons of a query match "before" dates."""
+    if "sortval" not in query:
+        return query
+    try:
+        tree = ast.parse(query, mode="eval")
+    except SyntaxError:
+        # GOQL reports the error
+        return query
+    return ast.unparse(_BeforeDate().visit(tree))
+
+
+def _with_total(content_parts: list[str], total: int, matches: str, advice: str) -> str:
+    """Join rendered records, stating the exact number of matches.
+
+    The total comes first, where a small model does not overlook it, and an
+    incomplete list also ends with a reminder, so that the model does not
+    count the records instead.
+    """
+    shown = len(content_parts)
+    if shown >= total:
+        header = f"Total: {total} {matches}. All of them are listed below."
+        return "\n\n".join([header, *content_parts])
+    header = (
+        f"Total: {total} {matches}. PARTIAL LIST: only {shown} of them are"
+        f" listed below. {advice}"
+    )
+    footer = f"---\nShowing {shown} of {total} {matches}. The list is incomplete."
+    return "\n\n".join([header, *content_parts, footer])
+
+
+def _partial_advice(cut_by_length: bool, max_results: int, limit: int) -> str:
+    """Tell the model how to see the matches missing from a partial list."""
+    if not cut_by_length and max_results < limit:
+        return f"To list more, increase max_results (at most {limit})."
+    return (
+        "The rest do not fit in one result; to list them, split the search"
+        " with narrower criteria."
+    )
+
+
 def _get_relationship_prefix(db_handle, anchor_person, result_person, logger) -> str:
     """Get a relationship string prefix for a result person.
 
@@ -231,7 +316,7 @@ def _apply_gramps_filter(
     - Filter application
     - Result iteration with privacy checking
     - Context length limiting
-    - Truncation messages
+    - Stating the total number of matches, and whether the list is partial
     - Error handling
     - Optional relationship calculation
 
@@ -266,7 +351,14 @@ def _apply_gramps_filter(
         try:
             rules = [
                 (
-                    {**rule, "values": [_resolve_places(db_handle, rule["values"][0])]}
+                    {
+                        **rule,
+                        "values": [
+                            _include_before_dates(
+                                _resolve_places(db_handle, rule["values"][0])
+                            )
+                        ],
+                    }
                     if rule["name"] == "MatchesQuery"
                     else rule
                 )
@@ -275,6 +367,19 @@ def _apply_gramps_filter(
         except ValueError as e:
             db_handle.close()
             return f"Invalid filter: {e}"
+
+        # Get the appropriate method to fetch objects
+        get_method_name = f"get_{namespace.lower()}_from_handle"
+        get_method = getattr(db_handle, get_method_name)
+
+        if handles is not None:
+            # handles taken from references may repeat or be private, which
+            # would make the total wrong
+            handles = [
+                handle
+                for handle in dict.fromkeys(handles)
+                if get_object_or_none(db_handle, namespace, handle) is not None
+            ]
 
         args = {"rules": json.dumps({"rules": rules})}
         try:
@@ -302,6 +407,7 @@ def _apply_gramps_filter(
         max_length = ctx.deps.max_context_length
         per_item_max = 10000
         current_length = 0
+        cut_by_length = False
 
         # Get the anchor person for relationship calculation if requested
         anchor_person = None
@@ -318,16 +424,13 @@ def _apply_gramps_filter(
                     "Error fetching anchor person %s: %s", show_relation_with, e
                 )
 
-        # Get the appropriate method to fetch objects
-        get_method_name = f"get_{namespace.lower()}_from_handle"
-        get_method = getattr(db_handle, get_method_name)
-
         for handle in matching_handles:
             try:
                 obj = get_method(handle)
 
                 # the private proxy returns None for private objects
                 if obj is None:
+                    total_matches -= 1
                     continue
 
                 content = render_object(db_handle, namespace, obj)
@@ -356,6 +459,7 @@ def _apply_gramps_filter(
                         max_length,
                         len(context_parts),
                     )
+                    cut_by_length = True
                     break
 
                 context_parts.append(content)
@@ -365,23 +469,21 @@ def _apply_gramps_filter(
                 logger.warning("Error processing %s %s: %s", namespace, handle, e)
                 continue
 
-        if not context_parts:
+        if total_matches == 0:
             db_handle.close()
-            return f"{empty_message} (or all results are private)."
+            return empty_message
 
-        result = "\n\n".join(context_parts)
-
-        # Add truncation messages
-        returned_count = len(context_parts)
-        if returned_count < total_matches:
-            result += f"\n\n---\nShowing {returned_count} of {total_matches} matching {namespace.lower()}s. Use max_results parameter to see more."
-        elif total_matches == max_results:
-            result += f"\n\n---\nShowing {returned_count} {namespace.lower()}s (limit reached). There may be more matches."
+        result = _with_total(
+            context_parts,
+            total_matches,
+            f"matching {_PLURALS[namespace]}",
+            _partial_advice(cut_by_length, max_results, MAX_FILTER_RESULTS),
+        )
 
         logger.debug(
             "Tool filter_%ss returned %d results (%d chars)",
             namespace.lower(),
-            returned_count,
+            len(context_parts),
             len(result),
         )
 
@@ -460,7 +562,7 @@ def search_genealogy_database(
         max_results: Maximum results to return (default: 20, max: 50)
 
     Returns:
-        Formatted genealogical data matching the query.
+        The total number of matches, then the matching records.
     """
     if ctx.deps.progress_callback:
         ctx.deps.progress_callback(
@@ -470,9 +572,12 @@ def search_genealogy_database(
     logger = get_logger()
 
     # Limit max_results to reasonable bounds
-    max_results = min(max(1, max_results), 50)
+    max_results = min(max(1, max_results), MAX_SEARCH_RESULTS)
 
-    object_types = [object_type.lower()] if object_type else None
+    # Tags are indexed, too, but have no record to show, so don't count them
+    object_types = (
+        [object_type.lower()] if object_type else [name.lower() for name in RENDERERS]
+    )
 
     db_handle = None
     try:
@@ -507,6 +612,7 @@ def search_genealogy_database(
         max_length = ctx.deps.max_context_length
         per_item_max = 10000  # Maximum chars per individual item
         current_length = 0
+        cut_by_length = False
 
         for hit in hits:
             content = render_handle(
@@ -514,6 +620,7 @@ def search_genealogy_database(
             )
             if not content:
                 # deleted since the index was last updated
+                total -= 1
                 continue
 
             # Truncate individual items if they're too long
@@ -531,16 +638,19 @@ def search_genealogy_database(
                     max_length,
                     len(context_parts),
                 )
+                cut_by_length = True
                 break
             context_parts.append(content)
             current_length += len(content) + 2
 
-        if not context_parts:
-            # e.g. only tags matched
+        if total == 0:
             return no_results
-        result = "\n\n".join(context_parts)
-        if len(context_parts) < total:
-            result += f"\n\n---\nShowing {len(context_parts)} of {total} matches."
+        result = _with_total(
+            context_parts,
+            total,
+            "matches",
+            _partial_advice(cut_by_length, max_results, MAX_SEARCH_RESULTS),
+        )
         logger.debug(
             "Tool search_genealogy_database returned %d results (%d chars)",
             len(context_parts),
@@ -624,7 +734,8 @@ def filter_people(
             When set, each result will include the relationship to this anchor person.
 
     Returns:
-        Formatted list of people matching the filter criteria.
+        The total number of matching people, then their records. Long lists are
+        partial; the total is always exact.
 
     Examples:
         - Find who was alive in 1880: probably_alive_on_date="1880-01-01"
@@ -642,7 +753,7 @@ def filter_people(
 
     logger = get_logger()
 
-    max_results = min(max(1, max_results), 100)
+    max_results = min(max(1, max_results), MAX_FILTER_RESULTS)
 
     rules: list[dict[str, Any]] = []
 
@@ -753,7 +864,8 @@ def filter_events(
         max_results: Maximum number of results to return (1-100, default 50)
 
     Returns:
-        A formatted string containing matching events with their details, or an error message.
+        The total number of matching events, then their records, or an error message.
+        Long lists are partial; the total is always exact.
 
     Examples:
         - "marriages in Boston": query="type.value == EventType.MARRIAGE", place="Boston"
@@ -763,7 +875,7 @@ def filter_events(
     if ctx.deps.progress_callback:
         ctx.deps.progress_callback("filter_events", "Filtering events...")
 
-    max_results = min(max(1, max_results), 100)
+    max_results = min(max(1, max_results), MAX_FILTER_RESULTS)
 
     rules: list[dict[str, Any]] = []
 
@@ -998,12 +1110,13 @@ def filter_families(
         max_results: Maximum results to return (default: 50, max: 100)
 
     Returns:
-        Formatted list of families matching the filter criteria.
+        The total number of matching families, then their records. Long lists are
+        partial; the total is always exact.
     """
     if ctx.deps.progress_callback:
         ctx.deps.progress_callback("filter_families", "Filtering families...")
 
-    max_results = min(max(1, max_results), 100)
+    max_results = min(max(1, max_results), MAX_FILTER_RESULTS)
 
     rules: list[dict[str, Any]] = []
 
